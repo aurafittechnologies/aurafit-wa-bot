@@ -11,6 +11,8 @@ const TIER_LABEL = {
   dimmable_tunable: 'Dimmable & Tunable',
 };
 
+const normWatt = (w) => String(w || '').replace(/\s+/g, '').toUpperCase();
+const tidyColour = (c) => String(c || '').replace(/\s*\/\s*/g, '/').replace(/\s*\+\s*/g, '+').replace(/\s+/g, ' ').trim();
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const money = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const offer = (mrp) => money(mrp - money((mrp * DISCOUNT) / 100));
@@ -54,8 +56,8 @@ const CATEGORY_HINTS = [
 
 function variantView(v) {
   const prices = {};
-  for (const t of TIERS) if (v.prices[t]) prices[t] = { mrp: v.prices[t], your_price: offer(v.prices[t]) };
-  return { variant_id: v.id, watt: v.watt, colour: v.colour || undefined, prices };
+  for (const t of TIERS) if (v.prices[t]) prices[t] = offer(v.prices[t]); // customer price per piece; MRP is never exposed
+  return { watt: normWatt(v.watt), colour: tidyColour(v.colour) || undefined, price_per_piece: prices };
 }
 
 function summarize(g, withVariants) {
@@ -188,6 +190,125 @@ function catalogIndex() {
   return lines.join('\n');
 }
 
+
+// ---------------- model resolution, options and quotation from specs ----------------
+const webModels = new Set(products.map((p) => norm(p.model)));
+const MODEL_RE = /\b(?:AU|QT)\s*[-.]?\s*(\d{2,3}|[A-Z]{2,4})\b/gi;
+
+function toAU(code) {
+  const t = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  let m = t.match(/^(?:AU|QT)?(\d{2,3})$/); if (m) return 'AU-' + m[1];
+  m = t.match(/^(?:AU|QT)([A-Z]{2,4}\d{0,3})$/); if (m) return 'AU-' + m[1];
+  return null;
+}
+function modelExists(au) {
+  if (!au) return false;
+  return webModels.has(norm(au)) || pricedGroups.some((g) => norm(g.web_model) === norm(au) || norm(g.code) === norm(au.replace(/^AU/, 'QT')));
+}
+// Find product codes in free text. bare=true also accepts a lone number like "101" as AU-101.
+function findModels(text, bare) {
+  const out = [], unknown = [];
+  const t = String(text || '');
+  let m; MODEL_RE.lastIndex = 0;
+  while ((m = MODEL_RE.exec(t))) { const au = toAU(m[0]); if (!au) continue; (modelExists(au) ? out : unknown).push(au); }
+  if (!out.length && !unknown.length && bare) {
+    const b = t.trim().match(/^(?:model|code|number|no\.?)?\s*#?\s*(\d{2,3})\s*$/i);
+    if (b && modelExists('AU-' + b[1])) out.push('AU-' + b[1]);
+  }
+  return { models: [...new Set(out)], unknown: [...new Set(unknown)] };
+}
+function groupsFor(au) {
+  return pricedGroups.filter((g) => norm(g.web_model) === norm(au) || norm(g.code) === norm(au.replace(/^AU/, 'QT')));
+}
+const specOf = (p, re) => { const r = p && p.specs.find((s) => re.test(s[0])); return r ? r[1] : ''; };
+const labelOf = (au) => String(au).replace('-', ' ');
+
+function optionsFor(au) {
+  const web = webProduct(au);
+  const gs = groupsFor(au);
+  const vs = gs.flatMap((g) => g.variants);
+  const watts = [...new Set(vs.map((v) => normWatt(v.watt)))];
+  const types = { single: vs.some((v) => v.prices.single_piece), three: vs.some((v) => v.prices.three_in_one), dim: vs.some((v) => v.prices.dimmable_tunable) };
+  const cctRaw = specOf(web, /^cct/i);
+  const cct = cctRaw ? cctRaw.split('/').map((x) => x.trim()).filter((x) => /^\d{4}k?$/i.test(x.replace(/\s/g, ''))).map((x) => x.toUpperCase().replace(/K?$/, 'K')) : [];
+  const colours = specOf(web, /^body colou?r/i) ? specOf(web, /^body colou?r/i).split(/[,/]/).map((x) => x.trim()).filter(Boolean) : [];
+  return {
+    model: au, name: web ? web.name : (gs[0] ? nice(gs[0].name) : au), category: web ? web.category : (gs[0] ? gs[0].category : ''),
+    priced: vs.length > 0, watts: watts.length ? watts : (specOf(web, /^wattage/i) ? specOf(web, /^wattage/i).split('/').map((x) => normWatt(x)) : []),
+    cct, colours, types, hasTunable: /tunable/i.test(cctRaw) || types.dim, image: web && web.images[0] ? web.images[0] : null, web,
+  };
+}
+
+// Short product card for WhatsApp (plain text; only the model code is highlighted with single asterisks)
+function cardText(au) {
+  const o = optionsFor(au);
+  const L = [`*${o.model}* ${o.name}${o.category ? ' - ' + o.category : ''}`, ''];
+  if (o.watts.length) L.push(`Wattage: ${o.watts.join(' / ')}`);
+  const cc = [...o.cct];
+  if (o.types.three) cc.push('3-in-1');
+  if (o.hasTunable) cc.push('Dimmable & Tunable');
+  if (cc.length) L.push(`Light colour: ${cc.join(' / ')}`);
+  if (o.colours.length) L.push(`Body colour: ${o.colours.join(' / ')}`);
+  const cri = specOf(o.web, /^cri/i), beam = specOf(o.web, /^beam/i), cut = specOf(o.web, /^cut ?out/i);
+  if (cut) L.push(`Cut out: ${cut}`);
+  if (beam) L.push(`Beam angle: ${beam}`);
+  if (cri) L.push(`CRI: ${cri}`);
+  return L.join('\n');
+}
+
+// ---- parsing customer specs out of free text ----
+const COLOUR_WORDS = [[/rose\s*gold|\brg\b/i, 'RG'], [/matte\s*black|\bmbk\b/i, 'MBK'], [/black|\bblk\b|\bgbk\b/i, 'BLK'], [/white|\bwh\b/i, 'WH'], [/gold/i, 'GLD'], [/silver/i, 'SLV'], [/grey|gray/i, 'GRY']];
+function parseSpecs(text, awaitingQty) {
+  const t = String(text || '');
+  const o = {};
+  let m = t.match(/(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/i); if (m) o.watt = m[1] + 'W';
+  const ks = [...new Set([...t.matchAll(/(\d{4})\s*k\b/gi)].map((x) => x[1] + 'K'))];
+  if (ks.length === 1) o.cct = ks[0]; else if (ks.length > 1) { o.cct = ks.join('/'); o.hint = 'three_in_one'; }
+  if (/3\s*[- ]?\s*in\s*[- ]?\s*1|3in1|tri[\s-]?colou?r/i.test(t)) o.hint = 'three_in_one';
+  else if (/dimmable|tunable|tunnable/i.test(t)) o.hint = 'dimmable_tunable';
+  m = t.match(/colou?r\s*[:\-]?\s*([A-Za-z][A-Za-z\- \/+]*?)(?:\s*[|,;]|\s+qty|\s+quantity|$)/i);
+  if (m) o.colour = m[1].trim().toUpperCase();
+  else for (const [re, c] of COLOUR_WORDS) if (re.test(t)) { o.colour = c; break; }
+  let rest = t.replace(/(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/ig, ' ').replace(/\d{4}\s*k\b/ig, ' ').replace(/\b(?:AU|QT)\s*[-.]?\s*\d{2,3}\b/ig, ' ');
+  m = rest.match(/\b(?:qty|quantity|qnty)\s*[:\-]?\s*(\d{1,6})\b/i) || rest.match(/\b(\d{1,6})\s*(?:pcs|pc|piece|pieces|nos|no|units|unit|numbers|number)\b/i) || rest.match(/\bx\s*(\d{1,6})\b/i);
+  if (m) o.qty = parseInt(m[1], 10);
+  else if (awaitingQty) { m = rest.match(/\b(\d{1,6})\b/); if (m) o.qty = parseInt(m[1], 10); }
+  return o;
+}
+
+// ---- build a quotation from {model, watt, cct, colour, qty, hint} items ----
+function quoteFromSpecs(items) {
+  const lines = [], unresolved = [];
+  for (const it of items || []) {
+    const au = toAU(it.model);
+    const label = au ? labelOf(au) : String(it.model || '');
+    const gs = au ? groupsFor(au) : [];
+    if (!gs.length) { unresolved.push({ model: au || it.model, reason: 'price_not_available' }); continue; }
+    let vs = gs.flatMap((g) => g.variants.map((v) => ({ v, g })));
+    const w = it.watt ? normWatt(it.watt) : null;
+    if (w) { const f = vs.filter((x) => normWatt(x.v.watt) === w); if (!f.length) { unresolved.push({ model: au, reason: 'watt_not_available', options: [...new Set(vs.map((x) => normWatt(x.v.watt)))] }); continue; } vs = f; }
+    else if (new Set(vs.map((x) => normWatt(x.v.watt))).size > 1) { unresolved.push({ model: au, reason: 'watt_needed', options: [...new Set(vs.map((x) => normWatt(x.v.watt)))] }); continue; }
+    if (vs.length > 1 && it.colour) { const c = norm(it.colour); const f = vs.filter((x) => norm(x.v.colour).includes(c) || c.includes(norm(x.v.colour))); if (f.length) vs = f; }
+    if (vs.length > 1 && new Set(vs.map((x) => JSON.stringify(x.v.prices))).size > 1) { unresolved.push({ model: au, reason: 'variant_unclear' }); continue; }
+    const { v, g } = vs[0];
+    let tier = it.hint;
+    if (!tier) tier = /tunable|dimmable/i.test(`${it.cct || ''} ${it.colour || ''}`) ? 'dimmable_tunable' : /\//.test(it.cct || '') ? 'three_in_one' : 'single_piece';
+    if (!v.prices[tier]) { unresolved.push({ model: au, reason: 'type_not_available', options: Object.keys(v.prices) }); continue; }
+    const qty = Math.floor(Number(it.qty));
+    if (!(qty >= 1) || qty > 100000) { unresolved.push({ model: au, reason: 'quantity_needed' }); continue; }
+    const mrp = v.prices[tier], disc = money((mrp * DISCOUNT) / 100), rate = money(mrp - disc);
+    const colour = it.colour ? String(it.colour).toUpperCase() : tidyColour(v.colour).toUpperCase();
+    const cct = it.cct && !/\//.test(it.cct) ? String(it.cct).toUpperCase() : (tier === 'three_in_one' ? '3-IN-1' : tier === 'dimmable_tunable' ? 'TUNABLE' : '');
+    const product = nice(g.name).toUpperCase();
+    lines.push({
+      product, code: g.code, model_label: label, watt: normWatt(v.watt), colour, cct, tier, qty, mrp, discount_pct: DISCOUNT, rate, amount: money(rate * qty),
+      description: [product, normWatt(v.watt), colour, cct].filter(Boolean).join(' \u2014 '),
+    });
+  }
+  const subtotal = money(lines.reduce((s, l) => s + l.mrp * l.qty, 0)), grand = money(lines.reduce((s, l) => s + l.amount, 0));
+  return { lines, unresolved, subtotal, total_discount: money(subtotal - grand), grand_total: grand };
+}
+
 const CATEGORY_OVERVIEW = [...new Set(variants.map((v) => v.category))].join('; ');
 
-module.exports = { catalogIndex, searchProducts, getProductDetails, webProduct, buildQuotation, offer, DISCOUNT, TIER_LABEL, CATEGORY_OVERVIEW, money, products };
+module.exports = { findModels, optionsFor, cardText, parseSpecs, quoteFromSpecs, toAU, labelOf, normWatt, catalogIndex, searchProducts, getProductDetails, webProduct, buildQuotation, offer, DISCOUNT, TIER_LABEL, CATEGORY_OVERVIEW, money, products };
