@@ -6,6 +6,7 @@
   var me = document.currentScript || (function () { var s = document.getElementsByTagName('script'); return s[s.length - 1]; })();
   var API = (me && me.getAttribute('data-api')) || (me && me.src ? new URL(me.src).origin : '');
   var PHONE = (me && me.getAttribute('data-phone')) || '+91 93564 47844';
+  var BM = parseInt((me && me.getAttribute('data-bottom-mobile')) || '14', 10) || 14; // lift the bubble on phones if the page has a bottom bar
   var GOLD = '#d7aa3a', INK = '#0b0b0b';
 
   function rid() { var a = new Uint8Array(12); (window.crypto || window.msCrypto).getRandomValues(a); return Array.prototype.map.call(a, function (x) { return ('0' + x.toString(16)).slice(-2); }).join(''); }
@@ -45,7 +46,7 @@
     '.in textarea{flex:1;border:1px solid #d9d5c9;border-radius:18px;padding:10px 14px;font-size:14px;outline:none;resize:none;height:42px;max-height:120px;font-family:inherit}.in textarea:focus{border-color:' + INK + '}' +
     '.in button{border:0;background:' + INK + ';color:' + GOLD + ';border-radius:22px;padding:0 16px;font-weight:600;font-size:13px;cursor:pointer}.in button:disabled,.in textarea:disabled{opacity:.5;cursor:default}' +
     '.ft{text-align:center;font-size:10.5px;color:#8a8a8a;padding:0 0 8px;background:#fff;letter-spacing:.14em}' +
-    '@media(max-width:520px){.win{right:0;bottom:0;width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0}.fab{right:14px;bottom:14px}}' +
+    '@media(max-width:520px){.win{right:0;bottom:0;width:100%;max-width:100%;height:100%;max-height:100%;border-radius:0}.fab{right:14px;bottom:' + BM + 'px}}' +
     '</style>' +
     '<button class="fab" aria-label="Chat with AuraFit">' + logo + '</button>' +
     '<div class="win" role="dialog" aria-label="AuraFit chat"><div class="hd"><div class="lg">' + logo + '</div><div><div class="t">AURAFIT ASSISTANT</div><div class="s">Products, quotations and support</div></div><button class="x" aria-label="Close chat">&times;</button></div>' +
