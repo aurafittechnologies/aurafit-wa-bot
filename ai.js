@@ -30,7 +30,7 @@ function plain(t, opt = {}) {
 
 const INDEX = cat.catalogIndex();
 
-function systemPrompt(rawName, isFirst, context) {
+function systemPrompt(rawName, isFirst, context, channel) {
   const customerName = flow.cleanName(rawName);
   const known = (label, v) => (v ? `${label}: ${v}. ` : '');
   return `You are Aura, the virtual assistant of ${company.name} (${company.tagline}), a premium LED lighting brand. On WhatsApp you are the product advisor, quotation desk and customer support. Customers: homeowners, architects, interior designers, electricians, contractors, dealers.
@@ -40,7 +40,7 @@ STYLE
 - Professional, courteous, calm. No slang, no emojis, no exclamation marks. In Hindi or Hinglish use respectful "aap". Reply in the customer's language.
 - Plain text only. No markdown. Highlight only the customer's name and product codes with single asterisks, like *AU-101*. Use "Rs" before prices.
 - ${isFirst ? `First message of this chat: begin with "${flow.dayPart()}${customerName ? ', *' + customerName + '*' : ''}. Welcome to ${company.name} (${company.website})." then answer in the same message.` : 'Do not greet again or introduce yourself.'}
-- ${customerName ? `Customer name: ${customerName}. Use it sparingly.` : 'Customer name unknown: ask once, politely, before a quotation.'} You already have their phone number.
+- ${customerName ? `Customer name: ${customerName}. Use it sparingly.` : 'Customer name unknown: ask once, politely, before a quotation.'} ${channel === 'web' ? 'This is the website chat: you do NOT have their phone number. Before create_quotation or notify_team, politely ask for their name and mobile number (one question at a time) and pass them in the tool call.' : 'You already have their phone number from WhatsApp.'}
 
 HOW YOU WORK
 1. Customer interested in a category, or asks for the catalogue: send_brochure, then ask them to send the product code (for example AU-101, AU-102).
@@ -75,8 +75,8 @@ const TOOLS = [
   { type: 'function', function: { name: 'show_product_card', description: 'Send the product card (photo and options) for a model so the customer can choose wattage, colour and quantity.', parameters: { type: 'object', properties: { model: { type: 'string', description: 'Code such as AU-101' } }, required: ['model'] } } },
   { type: 'function', function: { name: 'send_product_photos', description: 'Send more product photos.', parameters: { type: 'object', properties: { model: { type: 'string' } }, required: ['model'] } } },
   { type: 'function', function: { name: 'send_brochure', description: 'Send the AuraFit catalogue PDF.', parameters: { type: 'object', properties: {} } } },
-  { type: 'function', function: { name: 'create_quotation', description: 'Create the quotation PDF and send it on WhatsApp. Call only when model, wattage, light colour (CCT), colour and quantity are known for every item.', parameters: { type: 'object', properties: { customer_name: { type: 'string' }, project: { type: 'string', description: 'city or site, optional' }, items: { type: 'array', items: { type: 'object', properties: { model: { type: 'string', description: 'AU-101' }, watt: { type: 'string', description: '12W' }, cct: { type: 'string', description: '4000K, or 3-in-1, or tunable' }, colour: { type: 'string', description: 'WH, BLK, etc.' }, quantity: { type: 'integer' } }, required: ['model', 'quantity'] } } }, required: ['customer_name', 'items'] } } },
-  { type: 'function', function: { name: 'notify_team', description: 'Alert the AuraFit team about a lead or request that needs a human. Returns a reference number.', parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['lead', 'dealer_bulk', 'discount_request', 'price_on_request', 'order', 'complaint', 'other'] }, customer_name: { type: 'string' }, city: { type: 'string' }, details: { type: 'string' } }, required: ['kind', 'details'] } } },
+  { type: 'function', function: { name: 'create_quotation', description: 'Create the quotation PDF and send it on WhatsApp. Call only when model, wattage, light colour (CCT), colour and quantity are known for every item.', parameters: { type: 'object', properties: { customer_name: { type: 'string' }, phone: { type: 'string', description: 'mobile number (website chat only)' }, project: { type: 'string', description: 'city or site, optional' }, items: { type: 'array', items: { type: 'object', properties: { model: { type: 'string', description: 'AU-101' }, watt: { type: 'string', description: '12W' }, cct: { type: 'string', description: '4000K, or 3-in-1, or tunable' }, colour: { type: 'string', description: 'WH, BLK, etc.' }, quantity: { type: 'integer' } }, required: ['model', 'quantity'] } } }, required: ['customer_name', 'items'] } } },
+  { type: 'function', function: { name: 'notify_team', description: 'Alert the AuraFit team about a lead or request that needs a human. Returns a reference number.', parameters: { type: 'object', properties: { kind: { type: 'string', enum: ['lead', 'dealer_bulk', 'discount_request', 'price_on_request', 'order', 'complaint', 'other'] }, customer_name: { type: 'string' }, phone: { type: 'string', description: 'mobile number (website chat only)' }, city: { type: 'string' }, details: { type: 'string' } }, required: ['kind', 'details'] } } },
 ];
 
 function ref() {
@@ -115,9 +115,12 @@ async function runTool(name, args, ctx) {
       const out = { unresolved: q.unresolved.map((u) => ({ model: u.model, reason: u.reason, options: u.options })) };
       if (q.lines.length) {
         const meta = Q.newQuoteMeta();
-        const cust = { name: flow.cleanName(args.customer_name) || ctx.name || 'Customer', project: args.project || '', phone: ctx.from.replace(/^91/, '') };
+        const web = ctx.channel === 'web'; const ph = String(args.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
+        if (web && !/^[6-9]\d{9}$/.test(ph)) return { error: 'Ask the customer for a valid 10-digit mobile number first.' };
+        const cust = { name: flow.cleanName(args.customer_name) || ctx.name || 'Customer', project: args.project || '', phone: web ? ph : ctx.from.replace(/^91/, '') };
+        if (web) ctx.contact = `phone ${ph}, website chat`;
         ctx.actions.push({ type: 'quote', q, meta, cust });
-        ctx.notices.push(`Quotation ${meta.number}\n${cust.name}${cust.project ? ', ' + cust.project : ''} (+${ctx.from})\n` + q.lines.map((l) => `- ${l.qty} x ${l.description} @ ${Q.inr(l.rate)}`).join('\n') + `\nTotal: ${Q.inr(q.grand_total)}`);
+        ctx.notices.push(`Quotation ${meta.number}\n${cust.name}${cust.project ? ', ' + cust.project : ''} (${ctx.contact})\n` + q.lines.map((l) => `- ${l.qty} x ${l.description} @ ${Q.inr(l.rate)}`).join('\n') + `\nTotal: ${Q.inr(q.grand_total)}`);
         Object.assign(out, { status: 'quotation PDF sent to the customer', quotation_no: meta.number, valid_until: meta.valid_until, total: q.grand_total, lines: q.lines.map((l) => ({ item: l.description, qty: l.qty, price_per_piece: l.rate })) });
       }
       if (q.unresolved.length) out.next = 'For unresolved items ask the missing detail (see reason/options) or say the team will reach out and call notify_team.';
@@ -125,7 +128,8 @@ async function runTool(name, args, ctx) {
     }
     case 'notify_team': {
       const r = ref();
-      ctx.notices.push(`[${args.kind}] Ref ${r}\n${args.customer_name || flow.cleanName(ctx.name) || 'Customer'}${args.city ? ', ' + args.city : ''} (+${ctx.from})\n${args.details}`);
+      const ph = String(args.phone || '').replace(/\D/g, ''); if (ctx.channel === 'web' && ph) ctx.contact = `phone ${ph}, website chat`;
+      ctx.notices.push(`[${args.kind}] Ref ${r}\n${args.customer_name || flow.cleanName(ctx.name) || 'Customer'}${args.city ? ', ' + args.city : ''} (${ctx.contact})\n${args.details}`);
       return { notified: true, reference: r };
     }
     default: return { error: 'Unknown tool' };
@@ -152,11 +156,11 @@ const history = new Map(); // phone -> { t, msgs } kept in memory (resets if Ren
 const HISTORY_TTL = 6 * 3600 * 1000;
 const clean = (t, name) => plain(String(t || '').replace(/<function=[\s\S]*?(<\/function>|$)/g, '').replace(/^\s*Aura\s*:\s*/i, ''), { name: flow.cleanName(name) });
 
-async function respond({ from, name, text }) {
-  const ctx = { from, name, actions: [], notices: [] };
+async function respond({ from, name, text, channel }) {
+  const ctx = { from, name, channel, contact: flow.contactFor(from), actions: [], notices: [] };
   const h = history.get(from);
   const past = h && Date.now() - h.t < HISTORY_TTL ? h.msgs : [];
-  const messages = [{ role: 'system', content: systemPrompt(name, flow.isFirst(from), flow.context(from)) }, ...past, { role: 'user', content: text }];
+  const messages = [{ role: 'system', content: systemPrompt(name, flow.isFirst(from), flow.context(from), channel) }, ...past, { role: 'user', content: text }];
   let final = ''; let toolRetries = 0;
   for (let i = 0; i < 7; i++) {
     let data;

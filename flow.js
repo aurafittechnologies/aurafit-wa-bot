@@ -18,10 +18,10 @@ function cleanName(n) {
 function baseUrl() { return (process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL || '').replace(/\/$/, ''); }
 function brochureUrl() { return process.env.BROCHURE_URL || (baseUrl() ? baseUrl() + '/brochure.pdf' : ''); }
 
-function sess(from, waName) {
+function sess(from, waName, channel) {
   let s = sessions.get(from);
   if (!s || Date.now() - s.t > TTL) {
-    s = { name: '', nameGiven: false, phone: '', company: '', project: '', cart: [], queue: [], current: null, draft: {}, awaiting: null, auto: false, brochureAt: 0, greeted: false };
+    s = { from, channel: channel === 'web' ? 'web' : 'wa', name: '', nameGiven: false, phone: '', company: '', project: '', cart: [], queue: [], current: null, draft: {}, awaiting: null, auto: false, brochureAt: 0, greeted: false };
     sessions.set(from, s);
   }
   s.t = Date.now();
@@ -29,11 +29,12 @@ function sess(from, waName) {
   return s;
 }
 
+const contactOf = (s) => (s.channel === 'web' ? (s.phone ? `phone ${s.phone}, website chat` : 'website chat') : `+${s.from}`);
 const T = (body) => ({ type: 'text', body, raw: true });
 const b = (x) => `*${x}*`;
 const who = (s) => (s.name ? ` ${b(s.name)}` : '');
 const SITE = require('./company.json').website;
-const greetLine = (s) => `${dayPart()}${s.name ? ', ' + b(s.name) : ''}. Welcome to AuraFit Technologies (${SITE}).`;
+const greetLine = (s) => `${dayPart()}${s.name ? ', ' + b(s.name) : ''}. Welcome to AuraFit Technologies${s.channel === 'web' ? '' : ` (${SITE})`}.`;
 const withGreeting = (s, body) => { if (s.greeted) return body; s.greeted = true; return `${greetLine(s)}\n\n${body}`; };
 const inr = (n) => '\u20B9' + Number(n).toLocaleString('en-IN', { minimumFractionDigits: Number.isInteger(Number(n)) ? 0 : 2, maximumFractionDigits: 2 });
 const COLOUR_NAME = { WH: 'White', BLK: 'Black', GBK: 'Black', RG: 'Rose Gold', MBK: 'Matte Black', GLD: 'Gold', SLV: 'Silver', GRY: 'Grey' };
@@ -90,34 +91,76 @@ function priceReply(au, watt) {
   return lines.join('\n');
 }
 
-// ---------- enquiry message parser (same format the website sends) ----------
+// ---------- enquiry parser: website cart messages and long pasted lists of any size ----------
+const CODE = /\b(?:AU|QT)\s*[-.]?\s*(\d{2,3}|[A-Z]{2,4})\b/i;
+const CODE_G = /\b(?:AU|QT)\s*[-.]?\s*(?:\d{2,3}|[A-Z]{2,4})\b/gi;
+const CUSTOMER_FIELDS = [
+  ['name', /^\s*(?:customer\s*name|client\s*name|name)\s*[:\-]\s*(.+)$/i],
+  ['phone', /^\s*(?:contact(?:\s*(?:number|no\.?))?|phone(?:\s*(?:number|no\.?))?|mobile(?:\s*(?:number|no\.?))?|whatsapp(?:\s*(?:number|no\.?))?)\s*[:\-]\s*(.+)$/i],
+  ['company', /^\s*(?:company(?:\s*name)?|firm|organi[sz]ation)\s*[:\-]\s*(.+)$/i],
+  ['project', /^\s*(?:project(?:\s*\/\s*site)?|site|city|location|address)\s*[:\-]\s*(.+)$/i],
+  ['email', /^\s*e-?mail\s*[:\-]\s*(.+)$/i], ['gst', /^\s*gst(?:in)?(?:\s*(?:no\.?|number))?\s*[:\-]\s*(.+)$/i],
+];
+const FOOTER = /^\s*(?:please\s+(?:share|send|provide|confirm|let)|kindly|thank(?:s| you)|regards|best regards|warm regards)/i;
+const NUMBERED = /^\s*(?:item\s*)?(\d{1,3})\s*[.):\-]\s+(\S.*)$/i;
+const KEYS = {
+  watt: ['wattage', 'watt', 'watts', 'power'], qty: ['qty', 'quantity', 'qnty', 'nos', 'pcs', 'pieces', 'units'],
+  cct: ['cct', 'lightcolour', 'lightcolor', 'colourtemperature', 'colortemperature', 'kelvin', 'temperature'],
+  model: ['model', 'modelno', 'modelnumber', 'code', 'productcode'], spec: ['specification', 'specifications', 'spec', 'specs', 'finish', 'colour', 'color'],
+};
+
+function kvOf(parts) {
+  const kv = {};
+  for (const p of parts) {
+    const m = p.match(/^\s*([A-Za-z][A-Za-z .\/()]{0,28}?)\s*[:=]\s*(.+?)\s*$/); if (!m) continue;
+    const k = m[1].toLowerCase().replace(/[^a-z]/g, ''); if (!(k in kv)) kv[k] = m[2].trim();
+  }
+  return kv;
+}
+const pickKey = (kv, list) => { for (const k of list) if (kv[k]) return kv[k]; return ''; };
+
+function parseBlock(blockLines, n) {
+  const head = blockLines[0].replace(NUMBERED, '$2');
+  const text = blockLines.join(' | ');
+  const kv = kvOf(text.split(/\s*\|\s*/));
+  const km = pickKey(kv, KEYS.model);
+  const mm = (km && km.match(CODE)) || head.match(CODE) || text.match(CODE);
+  const model = mm ? cat.toAU(mm[0]) : null;
+  const name = head.replace(/\(?\s*model\s*[:\-]?\s*[^)|]*\)?/ig, ' ').replace(CODE_G, ' ').split(/\s[\u2014\u2013-]\s|\(|\||:/)[0].replace(/[^A-Za-z0-9+.\- ]/g, ' ').replace(/\s+/g, ' ').trim();
+  const sp = cat.parseSpecs(text, false);
+  const wv = pickKey(kv, KEYS.watt); const wsp = wv ? cat.parseSpecs(wv, false) : null; const watt = (wsp && wsp.watt) || sp.watt;
+  const qv = pickKey(kv, KEYS.qty); const qm = qv && qv.match(/\d{1,6}/); const qty = qm ? parseInt(qm[0], 10) : sp.qty;
+  const specParts = [];
+  const sv = pickKey(kv, KEYS.spec); if (sv) specParts.push(sv);
+  for (const k of Object.keys(kv)) if (/^(body|reflector|size|length|finish)/.test(k) && !KEYS.spec.includes(k)) specParts.push(`${k.toUpperCase()} ${kv[k]}`);
+  return { n, model, name, watt, wattAlt: sp.wattAlt, qtyAlt: sp.qtyAlt, cct: sp.cct, hint: sp.hint, qty, spec: specParts.join(', ').replace(/[\s,.;]+$/, '').toUpperCase(), raw: head };
+}
+
 function parseEnquiry(text) {
-  const lines = String(text || '').split(/\r?\n/);
+  const raw = String(text || '').replace(/[*_~`]/g, '').replace(/[\u2022\u25CF\u25AA\u2023]/g, '-');
+  const lines = raw.split(/\r?\n/);
   const cust = {};
-  const fields = [['name', /^\s*(?:customer\s*name|name)\s*[:\-]\s*(.+)$/i], ['phone', /^\s*(?:contact(?:\s*(?:number|no\.?))?|phone|mobile|whatsapp)\s*[:\-]\s*(.+)$/i],
-    ['company', /^\s*(?:company|firm|organi[sz]ation)\s*[:\-]\s*(.+)$/i], ['project', /^\s*(?:project(?:\s*\/\s*site)?|site|city|location)\s*[:\-]\s*(.+)$/i]];
-  const isField = (l) => fields.some(([, re]) => re.test(l));
-  for (const l of lines) for (const [k, re] of fields) { const m = l.match(re); if (m && m[1].trim()) cust[k] = m[1].trim(); }
-  const blocks = []; let cur = null;
+  const isField = (l) => CUSTOMER_FIELDS.some(([, re]) => re.test(l)) || FOOTER.test(l);
+  for (const l of lines) for (const [k, re] of CUSTOMER_FIELDS) { const m = l.match(re); if (m && m[1].trim()) cust[k] = m[1].trim(); }
+  let blocks = []; let cur = null;
   for (const l of lines) {
-    const m = l.match(/^\s*(\d+)[.)]\s+(.+)$/);
-    if (m && !isField(l)) { if (cur) blocks.push(cur); cur = [m[2]]; }
-    else if (isField(l)) { if (cur) { blocks.push(cur); cur = null; } }
+    if (isField(l)) { if (cur) { blocks.push(cur); cur = null; } continue; }
+    if (NUMBERED.test(l)) { if (cur) blocks.push(cur); cur = [l.trim()]; }
     else if (cur && l.trim()) cur.push(l.trim());
   }
   if (cur) blocks.push(cur);
-  const items = [];
-  for (const blk of blocks) {
-    const bt = blk.join(' | ');
-    const mm = bt.match(/model\s*[:\-]?\s*\(?\s*((?:AU|QT)\s*[-.]?\s*[A-Z0-9]{2,4})/i) || bt.match(/\b((?:AU|QT)\s*[-.]?\s*[A-Z0-9]{2,4})\b/i);
-    let model = mm ? cat.toAU(mm[1]) : null;
-    const name = bt.split(/\(|\u2014|\||model/i)[0].replace(/[^A-Za-z0-9+ ]/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!model && name) { const g = cat.searchProducts(name, 1).matches[0]; if (g && g.name.toLowerCase() === name.toLowerCase()) model = g.web_model || cat.toAU(g.code); }
-    const sp = cat.parseSpecs(bt.replace(/model\s*[:\-]?\s*\(?\s*(?:AU|QT)\s*[-.]?\s*[A-Z0-9]{2,4}\)?/i, ' '), false);
-    items.push({ model, name, watt: sp.watt, cct: sp.cct, colour: sp.colour, qty: sp.qty, hint: sp.hint });
+  let items = blocks.map((bl, i) => parseBlock(bl, i + 1));
+  const hasCustomer = Object.keys(cust).length > 0;
+  const enquiryWords = /enquir|inquir|quotation|quote|pricing|price|following products/i.test(text);
+  let ok = items.length >= 2 || (items.length === 1 && (items[0].model || hasCustomer || enquiryWords));
+  if (!ok) { // no numbering: several product codes with quantities in one message
+    const segs = []; const body = lines.filter((l) => !isField(l)).join('\n'); let m; const re = new RegExp(CODE_G.source, 'gi'); const pos = [];
+    while ((m = re.exec(body))) pos.push(m.index);
+    pos.forEach((p, i) => segs.push(body.slice(p, i + 1 < pos.length ? pos[i + 1] : body.length).trim()));
+    const parsed = segs.map((sg, i) => parseBlock([sg], i + 1));
+    if (parsed.length >= 2 && parsed.filter((x) => x.qty || x.watt).length >= 2) { items = parsed; ok = true; }
   }
-  const looksLikeEnquiry = /enquir|inquir|quotation|quote|pricing|price|following products/i.test(text) || items.some((i) => i.qty);
-  if (!items.length || !looksLikeEnquiry) return null;
+  if (!ok) return null;
   return { customer: cust, items };
 }
 
@@ -170,6 +213,7 @@ function finishAndQuote(s, out, t) {
 function makeQuote(s, out) {
   if (!s.cart.length) return false;
   if (!s.name) { s.awaiting = 'name'; out.actions.push(T('May I have your name for the quotation, please?')); return true; }
+  if (s.channel === 'web' && !s.phone) { s.awaiting = 'phone'; out.actions.push(T('May I have your mobile number, please? Our team will use it to follow up on your quotation.')); return true; }
   const q = cat.quoteFromSpecs(s.cart);
   const Q = require('./quote');
   const meta = Q.newQuoteMeta();
@@ -177,23 +221,70 @@ function makeQuote(s, out) {
   s.cart = []; s.auto = false; s.awaiting = null;
   if (q.unresolved.length) {
     out.actions.push(T(`Our team will reach out to you shortly regarding ${q.unresolved.map((u) => b(u.model)).join(', ')}.`));
-    out.notices.push(`[price_on_request] ${s.name} (+${s.waPhone}) needs a team follow-up: ${q.unresolved.map((u) => `${u.model} (${u.reason})`).join(', ')}`);
+    out.notices.push(`[price_on_request] ${s.name} (${contactOf(s)}) needs a team follow-up: ${q.unresolved.map((u) => `${u.model} (${u.reason})`).join(', ')}`);
   }
   if (q.lines.length) {
     out.actions.unshift({ type: 'quote', q, meta, cust });
     out.actions.push(T(`Thank you, ${b(s.name)}. Your quotation ${b(meta.number)} is attached.\n\nTotal: ${inr(q.grand_total)} (inclusive of taxes). Valid until ${meta.valid_until}.\n\nOur team will confirm availability and delivery. Is there anything else I can help you with?`));
-    out.notices.push(`Quotation ${meta.number}\n${s.name}${s.project ? ', ' + s.project : ''} (+${s.waPhone})\n` + q.lines.map((l) => `- ${l.qty} x ${l.description} @ ${inr(l.rate)}`).join('\n') + `\nTotal: ${inr(q.grand_total)}`);
+    out.notices.push(`Quotation ${meta.number}\n${s.name}${s.project ? ', ' + s.project : ''} (${contactOf(s)})\n` + q.lines.map((l) => `- ${l.qty} x ${l.description} @ ${inr(l.rate)}`).join('\n') + `\nTotal: ${inr(q.grand_total)}`);
   }
   return true;
 }
 
-function handle({ from, waName, text, brochureLink }) {
-  const s = sess(from, waName); s.waPhone = from;
+// ---------- big enquiry: quote everything that can be quoted in one go, list the rest ----------
+function reasonText(u, it) {
+  if (u.reason === 'watt_needed') return `please confirm the wattage (${u.options.join(' / ')})`;
+  if (u.reason === 'watt_not_available') return `${it.watt} is not available (available: ${u.options.join(' / ')})`;
+  if (u.reason === 'type_not_available') return `that light colour option is not available${it.watt ? ' in ' + it.watt : ''}`;
+  if (u.reason === 'quantity_needed') return 'please confirm the quantity';
+  if (u.reason === 'colour_needed') return `please confirm the body colour (${u.options.join(' / ')})`;
+  if (u.reason === 'colour_not_available') return `that colour is not available (available: ${u.options.join(' / ')})`;
+  return null; // price_not_available, team_confirm, variant_unclear -> the team follows up
+}
+function resume(s, out) { if (s.held) { const e = s.held; s.held = null; return processEnquiry(s, e, out); } return makeQuote(s, out); }
+
+function processEnquiry(s, enq, out) {
+  if (!s.name) { s.held = enq; s.awaiting = 'name'; out.actions.push(T('May I have your name for the quotation, please?')); return true; }
+  if (s.channel === 'web' && !s.phone) { s.held = enq; s.awaiting = 'phone'; out.actions.push(T('May I have your mobile number, please? Our team will use it to follow up on your quotation.')); return true; }
+  const team = new Map(), qItems = [];
+  const toTeam = (label) => team.set(label, (team.get(label) || 0) + 1);
+  const label = (it) => (it.model && /^AU-/.test(it.model) ? it.model : (it.name ? it.name.toUpperCase() : (it.model || `Item ${it.n}`)));
+  for (const it of enq.items) {
+    const model = it.model || cat.findByName(it.name);
+    if (!model) { toTeam(label(it)); continue; }
+    if (!cat.optionsFor(model).priced) { toTeam(label({ ...it, model })); continue; }
+    qItems.push({ ...it, model });
+  }
+  const r = cat.quoteFromSpecs(qItems);
+  const pending = [];
+  for (const u of r.unresolved) { const it = qItems[u.i]; const t = reasonText(u, it); if (t) pending.push(`${label(it)}: ${t}`); else toTeam(label(it)); }
+  const total = enq.items.length;
+  const teamList = [...team.entries()].map(([k, n]) => (n > 1 ? `${k} (${n} items)` : k));
+  const Q = require('./quote');
+  const parts = [];
+  if (r.lines.length) {
+    const meta = Q.newQuoteMeta();
+    out.actions.push({ type: 'quote', q: r, meta, cust: { name: s.name, company: s.company, phone: s.phone || s.waPhone, project: s.project } });
+    parts.push(`Thank you, ${b(s.name)}. Your quotation ${b(meta.number)} is attached (${r.lines.length === total ? r.lines.length + (total > 1 ? ' items' : ' item') : r.lines.length + ' of ' + total + ' items'}).`, '', `Total: ${inr(r.grand_total)} (inclusive of taxes). Valid until ${meta.valid_until}.`);
+    out.notices.push(`Quotation ${meta.number}\n${s.name}${s.project ? ', ' + s.project : ''} (${contactOf(s)})\n` + r.lines.map((l) => `- ${l.qty} x ${l.description} @ ${inr(l.rate)}`).join('\n') + `\nTotal: ${inr(r.grand_total)}`);
+  } else parts.push(`Thank you, ${b(s.name)}. Your enquiry for ${total} item${total > 1 ? 's' : ''} has been received.`);
+  if (teamList.length) { parts.push('', `Our team will reach out to you shortly with the price for: ${teamList.slice(0, 10).join(', ')}${teamList.length > 10 ? ` and ${teamList.length - 10} more` : ''}.`); }
+  if (pending.length) parts.push('', 'To complete these items, please confirm:', ...pending.slice(0, 8).map((x) => '\u2022 ' + x), ...(pending.length > 8 ? [`\u2022 and ${pending.length - 8} more`] : []));
+  if (r.lines.some((l) => l.cctMissing)) parts.push('', 'Where the light colour was not mentioned, the quotation is based on single colour. Please tell me if any item should be 3-in-1 or tunable.');
+  if (r.lines.length) parts.push('', 'Our team will also confirm availability and delivery.');
+  out.actions.push(T(parts.join('\n')));
+  if (teamList.length || pending.length) out.notices.push(`[price_on_request] ${s.name} (${contactOf(s)}) enquiry follow-up\nTeam: ${teamList.join(', ') || '-'}\nCustomer to confirm: ${pending.join(' | ') || '-'}`);
+  s.cart = []; s.awaiting = null; s.current = null; s.draft = {}; s.greeted = true;
+  return true;
+}
+
+function handle({ from, waName, text, brochureLink, channel }) {
+  const s = sess(from, waName, channel); s.waPhone = s.channel === 'web' ? '' : from;
   const out = { handled: true, actions: [], notices: [] };
   const t = String(text || '').trim();
   if (!t) return { handled: false };
 
-  // 1. enquiry message from the website
+  // 1. enquiry message (website cart or a long pasted list)
   const enq = parseEnquiry(t);
   if (enq) {
     const c = enq.customer;
@@ -201,26 +292,27 @@ function handle({ from, waName, text, brochureLink }) {
     const digits = String(c.phone || '').replace(/\D/g, ''); const ten = digits.length === 12 && digits.startsWith('91') ? digits.slice(2) : digits;
     if (/^[6-9]\d{9}$/.test(ten)) s.phone = ten;
     if (c.company) s.company = c.company; if (c.project) s.project = c.project;
-    s.cart = []; s.queue = []; s.auto = true; s.greeted = true; s.current = null; s.draft = {};
-    const bad = [];
-    for (const it of enq.items) {
-      if (!it.model || !cat.optionsFor(it.model).priced) { bad.push(it); continue; }
-      s.queue.push(it);
-    }
-    if (bad.length) {
-      out.actions.push(T(`Our team will reach out to you shortly regarding ${bad.map((x) => b(x.model || x.name || 'your product')).join(', ')}.`));
-      out.notices.push(`[price_on_request] ${s.name || from} (+${from}) enquired about: ${bad.map((x) => x.model || x.name).join(', ')}`);
-    }
-    if (!s.queue.length) { s.auto = false; return out; }
-    s.enqIntro = true;
-    advance(s, out, false);
+    processEnquiry(s, enq, out);
     return out;
   }
 
+  // 2a. website chat: mobile number requested before the quotation
+  if (s.awaiting === 'phone') {
+    const d = t.replace(/\D/g, ''); const ten = d.length === 12 && d.startsWith('91') ? d.slice(2) : d;
+    if (/^[6-9]\d{9}$/.test(ten)) { s.phone = ten; s.awaiting = null; resume(s, out); return out; }
+    out.actions.push(T('Please enter a valid 10-digit mobile number, for example 9876543210.')); return out;
+  }
+  // 2b. website chat: the greeting asked for the visitor's name
+  if (s.awaiting === 'webname') {
+    s.awaiting = null;
+    const nm = cleanName(t.replace(/^(my name is|i am|i'm|this is|mera naam|naam)\s+/i, ''));
+    const isName = nm && nm.split(' ').length <= 4 && !/\d/.test(nm) && !/[?]/.test(t) && !GREET.test(t) && !BROCHURE.test(t) && !CATEGORY.test(t) && !PRICEQ.test(t);
+    if (isName) { s.name = nm; s.nameGiven = true; out.actions.push(T(`Thank you, ${b(s.name)}. Which product are you looking for? For example: COB, Downlight, Cylinder, Track Light, Panel or Flood Light. If you have already chosen a model, please send its code, for example ${b('AU-101')}.`)); return out; }
+  }
   // 2. awaiting the customer's name for the quotation
   if (s.awaiting === 'name') {
     const nm = cleanName(t.replace(/^(my name is|i am|i'm|this is|mera naam|naam)\s+/i, ''));
-    if (nm && nm.split(' ').length <= 4 && !/\d/.test(nm)) { s.name = nm; s.nameGiven = true; s.awaiting = null; makeQuote(s, out); return out; }
+    if (nm && nm.split(' ').length <= 4 && !/\d/.test(nm)) { s.name = nm; s.nameGiven = true; s.awaiting = null; resume(s, out); return out; }
   }
 
   // 3. plain greeting
@@ -229,7 +321,9 @@ function handle({ from, waName, text, brochureLink }) {
       s.greeted = true;
       const url = brochureLink || brochureUrl();
       if (url) { out.actions.push({ type: 'document', link: url, filename: 'AuraFit-Catalogue-2026.pdf', caption: 'AuraFit Lights - Catalogue 2026' }); s.brochureAt = Date.now(); }
-      out.actions.push(T(`${greetLine(s)}\n\nI am Aura, your virtual assistant for products, quotations and support.${url ? ' Our brochure is attached for your reference.' : ''}\n\nWhich product are you looking for? For example: COB, Downlight, Cylinder, Track Light, Panel or Flood Light. If you have already chosen a model, please send its code, for example ${b('AU-101')}.`));
+      const intro = `${greetLine(s)}\n\nI am Aura, your virtual assistant for products, quotations and support.${url ? ' Our brochure is attached for your reference.' : ''}`;
+      if (s.channel === 'web' && !s.name) { s.awaiting = 'webname'; out.actions.push(T(`${intro}\n\nMay I know your name, please?`)); }
+      else out.actions.push(T(`${intro}\n\nWhich product are you looking for? For example: COB, Downlight, Cylinder, Track Light, Panel or Flood Light. If you have already chosen a model, please send its code, for example ${b('AU-101')}.`));
     }
     else out.actions.push(T(`Hello${who(s)}, how may I assist you?`));
     return out;
@@ -241,14 +335,15 @@ function handle({ from, waName, text, brochureLink }) {
   if (f.models.length || f.unknown.length) {
     if (f.unknown.length && !f.models.length) {
       out.actions.push(T(withGreeting(s, `Thank you. Our team will reach out to you shortly regarding ${f.unknown.map(b).join(', ')}.`)));
-      out.notices.push(`[lead] ${s.name || from} (+${from}) asked about ${f.unknown.join(', ')}: "${t.slice(0, 120)}"`);
+      out.notices.push(`[lead] ${s.name || from} (${contactOf(s)}) asked about ${f.unknown.join(', ')}: "${t.slice(0, 120)}"`);
       return out;
     }
     const sp = cat.parseSpecs(t, false);
+    if (f.models.length === 1) { const rw = cat.resolveWatt(sp, cat.optionsFor(f.models[0]).watts); sp.watt = rw.watt; sp.qty = rw.qty; }
     if (PRICEQ.test(t)) { f.models.slice(0, 3).forEach((m, i) => out.actions.push(T((i === 0 ? '' : '') + priceReply(m, sp.watt ? cat.normWatt(sp.watt) : null)))); if (s.cart.length) out.actions.push(T(MORE_PROMPT)); return out; }
     if (f.models.length === 1 && (sp.qty || sp.watt || sp.cct || sp.hint)) {
       s.current = f.models[0]; s.draft = { watt: sp.watt, cct: sp.cct, colour: sp.colour, qty: sp.qty, hint: sp.hint };
-      if (!applyDefaults(s)) { out.actions.push(T(`Thank you. Our team will reach out to you shortly regarding ${b(s.current)}.`)); out.notices.push(`[price_on_request] ${s.name || from} (+${from}) asked about ${s.current}`); s.current = null; return out; }
+      if (!applyDefaults(s)) { out.actions.push(T(`Thank you. Our team will reach out to you shortly regarding ${b(s.current)}.`)); out.notices.push(`[price_on_request] ${s.name || from} (${contactOf(s)}) asked about ${s.current}`); s.current = null; return out; }
       const m = missing(cat.optionsFor(s.current), s.draft);
       if (m) { s.awaiting = m; out.actions.push(cardAction(s.current, ask(cat.optionsFor(s.current), m))); return out; }
       finishAndQuote(s, out, t); return out;
@@ -259,7 +354,7 @@ function handle({ from, waName, text, brochureLink }) {
       const last = i === shown.length - 1;
       out.actions.push(cardAction(m, last ? (o.priced ? 'Please share the wattage, light colour, body colour and quantity you need.' : 'Our team will share the price shortly. Please share the quantity you need.') : ''));
     });
-    if (shown.length === 1) { s.current = shown[0]; s.draft = {}; s.awaiting = 'specs'; if (!cat.optionsFor(s.current).priced) { s.pendingTeam = true; out.notices.push(`[price_on_request] ${s.name || from} (+${from}) asked about ${s.current}`); s.current = null; s.awaiting = null; } }
+    if (shown.length === 1) { s.current = shown[0]; s.draft = {}; s.awaiting = 'specs'; if (!cat.optionsFor(s.current).priced) { s.pendingTeam = true; out.notices.push(`[price_on_request] ${s.name || from} (${contactOf(s)}) asked about ${s.current}`); s.current = null; s.awaiting = null; } }
     else { s.current = null; out.actions.push(T('Please tell me which model you would like to proceed with.')); }
     if (f.unknown.length) out.actions.push(T(`Our team will reach out to you shortly regarding ${f.unknown.map(b).join(', ')}.`));
     if (!s.greeted) { s.greeted = true; out.actions.unshift(T(greetLine(s))); }
@@ -280,11 +375,12 @@ function handle({ from, waName, text, brochureLink }) {
   if (s.current) {
     const o = cat.optionsFor(s.current);
     const sp = cat.parseSpecs(t, s.awaiting === 'qty' || (s.draft.watt && (s.draft.cct || s.draft.hint || !optionsText(o).length)));
-    if (!sp.watt && /^\s*\d+(\.\d+)?\s*w?\s*$/i.test(t) && s.awaiting === 'watt') { const w = String(parseFloat(t)) + 'W'; if (o.watts.includes(w)) sp.watt = w; }
+    { const rw = cat.resolveWatt(sp, o.watts); sp.watt = rw.watt; sp.qty = rw.qty; }
+    if (!sp.watt && /^\s*\d+(\.\d+)?\s*w?\s*$/i.test(t) && s.awaiting === 'watt') { const w = String(parseFloat(t)) + 'W'; if (cat.findWatt(o.watts, w)) sp.watt = w; }
     if (!sp.cct && !sp.hint && s.awaiting === 'cct') for (const [re, k] of CCT_WORDS) if (re.test(t) && (!o.cct.length || o.cct.includes(k) || (k === '6500K' && o.cct.includes('6000K')))) { sp.cct = o.cct.includes(k) ? k : o.cct.find((x) => x === '6000K'); break; }
     if (sp.watt || sp.cct || sp.colour || sp.qty || sp.hint) {
       const d = s.draft;
-      if (sp.watt) { if (o.watts.length && !o.watts.includes(sp.watt)) { out.actions.push(T(`${sp.watt} is not available for ${b(s.current)}. ${ask(o, 'watt')}`)); return out; } d.watt = sp.watt; }
+      if (sp.watt) { if (o.watts.length && !cat.findWatt(o.watts, sp.watt)) { out.actions.push(T(`${sp.watt} is not available for ${b(s.current)}. ${ask(o, 'watt')}`)); return out; } d.watt = sp.watt; }
       if (sp.cct) { if (!/\//.test(sp.cct) && o.cct.length && !o.cct.includes(sp.cct)) { out.actions.push(T(`${sp.cct} is not available for ${b(s.current)}. ${ask(o, 'cct')}`)); return out; } d.cct = sp.cct; d.hint = sp.hint || d.hint; }
       else if (sp.hint) { if ((sp.hint === 'three_in_one' && !o.types.three) || (sp.hint === 'dimmable_tunable' && !o.hasTunable)) { out.actions.push(T(`That option is not available for ${b(s.current)}. ${ask(o, 'cct')}`)); return out; } d.hint = sp.hint; d.cct = null; }
       if (sp.colour) d.colour = sp.colour;
@@ -325,4 +421,6 @@ function setCurrent(from, model) { const s = sessions.get(from); if (s) { s.curr
 const markGreeted = (from) => { const s = sessions.get(from); if (s) s.greeted = true; };
 const isFirst = (from) => { const s = sessions.get(from); return !s || !s.greeted; };
 
-module.exports = { handle, cardAction, setCurrent, context, cleanName, dayPart, brochureUrl, markGreeted, isFirst, parseEnquiry, sessions };
+const nameFor = (from) => { const s = sessions.get(from); return s ? s.name : ''; };
+const contactFor = (from) => { const s = sessions.get(from); return s ? contactOf(s) : `+${from}`; };
+module.exports = { nameFor, contactFor, handle, cardAction, setCurrent, context, cleanName, dayPart, brochureUrl, markGreeted, isFirst, parseEnquiry, sessions };

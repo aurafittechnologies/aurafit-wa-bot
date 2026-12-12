@@ -11,7 +11,27 @@ const TIER_LABEL = {
   dimmable_tunable: 'Dimmable & Tunable',
 };
 
-const normWatt = (w) => String(w || '').replace(/\s+/g, '').toUpperCase();
+const normWatt = (w) => String(w || '').replace(/\s+/g, ' ').replace(/\s*-\s*/g, '-').replace(/\u00D7/g, 'x').replace(/(\d)\s+(?=W\b)/gi, '$1').trim().toUpperCase(); // display label
+const canonWatt = (w) => {
+  const x = String(w || '').toUpperCase().replace(/\s+/g, '').replace(/\u00D7/g, 'X'); let m;
+  if ((m = x.match(/^(\d+(?:\.\d+)?)W-?X(\d+)$/))) return `${m[2]}X${m[1]}W`;
+  if ((m = x.match(/^(\d+)X(\d+(?:\.\d+)?)W$/))) return `${m[1]}X${m[2]}W`;
+  return x;
+};
+const wattMatches = (want, have) => { const a = canonWatt(want), b = canonWatt(have); return a === b || (b.startsWith(a) && /^[^0-9.]/.test(b.slice(a.length))); };
+const colourClasses = (t) => {
+  const u = String(t || '').toUpperCase(); const c = new Set();
+  if (/\bGBK\b|\bGBLK\b|GREY|GRAY|SHIN+ING|GLOSSY|\bGRY\b/.test(u)) c.add('G');
+  if (/\bRG\b|\bRGD\b|ROSE\s*GOLD|ROSEGOLD|SILVER|\bSLV\b/.test(u)) c.add('R');
+  if (/\bBK\b|\bBLK\b|BLACK|\bMB\b|\bMBK\b|MATT/.test(u)) c.add('B');
+  if (/\bWH\b|WHITE|\bMW\b/.test(u)) c.add('W');
+  return c;
+};
+const variantClass = (label) => { const u = String(label || '').toUpperCase(); return /GBLK|GBK|SHIN|GREY/.test(u) ? 'G' : /RGD|ROSE|SILVER/.test(u) ? 'R' : 'STD'; };
+const CLASS_NAME = { G: 'Grey-Black', R: 'Rose Gold / Silver', STD: 'Black / White' };
+// "12W x 2" is the dual-LED 12W only if the product has that variant, otherwise it means 2 pieces of 12W
+const resolveWatt = (sp, list) => (sp.wattAlt && (list || []).some((l) => wattMatches(sp.wattAlt, l)) ? { watt: sp.wattAlt, qty: sp.qty } : { watt: sp.watt, qty: sp.qty != null ? sp.qty : sp.qtyAlt });
+const findWatt = (list, want) => (list || []).find((l) => wattMatches(want, l));
 const tidyColour = (c) => String(c || '').replace(/\s*\/\s*/g, '/').replace(/\s*\+\s*/g, '+').replace(/\s+/g, ' ').trim();
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const money = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
@@ -257,11 +277,16 @@ function cardText(au) {
 }
 
 // ---- parsing customer specs out of free text ----
-const COLOUR_WORDS = [[/rose\s*gold|\brg\b/i, 'RG'], [/matte\s*black|\bmbk\b/i, 'MBK'], [/black|\bblk\b|\bgbk\b/i, 'BLK'], [/white|\bwh\b/i, 'WH'], [/gold/i, 'GLD'], [/silver/i, 'SLV'], [/grey|gray/i, 'GRY']];
+const COLOUR_WORDS = [[/grey[\s-]*black|gray[\s-]*black|\bgbk\b|\bgblk\b|shin+ing/i, 'GBK'], [/rose\s*gold|\brg\b|\brgd\b/i, 'RG'], [/matte\s*black|matt\s*black|\bmbk\b/i, 'MBK'], [/black|\bblk\b|\bbk\b/i, 'BLK'], [/white|\bwh\b/i, 'WH'], [/gold/i, 'GLD'], [/silver/i, 'SLV'], [/grey|gray/i, 'GBK']];
 function parseSpecs(text, awaitingQty) {
   const t = String(text || '');
   const o = {};
-  let m = t.match(/(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/i); if (m) o.watt = m[1] + 'W';
+  let m;
+  const WATT_RES = [/(\d+(?:\.\d+)?)\s*w\s*[x\u00D7]\s*(\d+)\b/i, /\b(\d+)\s*[x\u00D7]\s*(\d+(?:\.\d+)?)\s*w(?:att)?s?\b/i, /(\d+\s*\+\s*\d+)\s*w\b/i, /(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/i];
+  if ((m = t.match(WATT_RES[0]))) { o.watt = `${m[1]}W`; o.wattAlt = `${m[2]}X${m[1]}W`; o.qtyAlt = parseInt(m[2], 10); }
+  else if ((m = t.match(WATT_RES[1]))) { o.watt = `${m[2]}W`; o.wattAlt = `${m[1]}X${m[2]}W`; o.qtyAlt = parseInt(m[1], 10); }
+  else if ((m = t.match(WATT_RES[2]))) o.watt = m[1].replace(/\s+/g, '') + 'W';
+  else if ((m = t.match(WATT_RES[3]))) o.watt = m[1] + 'W';
   const ks = [...new Set([...t.matchAll(/(\d{4})\s*k\b/gi)].map((x) => x[1] + 'K'))];
   if (ks.length === 1) o.cct = ks[0]; else if (ks.length > 1) { o.cct = ks.join('/'); o.hint = 'three_in_one'; }
   if (/3\s*[- ]?\s*in\s*[- ]?\s*1|3in1|tri[\s-]?colou?r/i.test(t)) o.hint = 'three_in_one';
@@ -269,7 +294,7 @@ function parseSpecs(text, awaitingQty) {
   m = t.match(/colou?r\s*[:\-]?\s*([A-Za-z][A-Za-z\- \/+]*?)(?:\s*[|,;]|\s+qty|\s+quantity|$)/i);
   if (m) o.colour = m[1].trim().toUpperCase();
   else for (const [re, c] of COLOUR_WORDS) if (re.test(t)) { o.colour = c; break; }
-  let rest = t.replace(/(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/ig, ' ').replace(/\d{4}\s*k\b/ig, ' ').replace(/\b(?:AU|QT)\s*[-.]?\s*\d{2,3}\b/ig, ' ');
+  let rest = t.replace(/(\d+(?:\.\d+)?)\s*w\s*[x\u00D7]\s*\d+\b/ig, ' ').replace(/\b\d+\s*[x\u00D7]\s*\d+(?:\.\d+)?\s*w(?:att)?s?\b/ig, ' ').replace(/(\d+(?:\.\d+)?)\s*(?:w|watt|watts)\b/ig, ' ').replace(/\d{4}\s*k\b/ig, ' ').replace(/\b(?:AU|QT)\s*[-.]?\s*\d{2,3}\b/ig, ' ');
   m = rest.match(/\b(?:qty|quantity|qnty)\s*[:\-]?\s*(\d{1,6})\b/i) || rest.match(/\b(\d{1,6})\s*(?:pcs|pc|piece|pieces|nos|no|units|unit|numbers|number)\b/i) || rest.match(/\bx\s*(\d{1,6})\b/i);
   if (m) o.qty = parseInt(m[1], 10);
   else if (awaitingQty) { m = rest.match(/\b(\d{1,6})\b/); if (m) o.qty = parseInt(m[1], 10); }
@@ -279,36 +304,60 @@ function parseSpecs(text, awaitingQty) {
 // ---- build a quotation from {model, watt, cct, colour, qty, hint} items ----
 function quoteFromSpecs(items) {
   const lines = [], unresolved = [];
-  for (const it of items || []) {
-    const au = toAU(it.model);
+  (items || []).forEach((it, idx) => {
+    const au = toAU(it.model) || (it.model ? String(it.model) : null);
     const label = au ? labelOf(au) : String(it.model || '');
     const gs = au ? groupsFor(au) : [];
-    if (!gs.length) { unresolved.push({ model: au || it.model, reason: 'price_not_available' }); continue; }
+    const U = (reason, options) => unresolved.push({ i: idx, model: au || it.model, name: it.name, reason, options });
+    if (!gs.length) return U('price_not_available');
+    if (gs.some((g) => /strip/i.test(g.name))) return U('team_confirm'); // strips: unit and size need the team
     let vs = gs.flatMap((g) => g.variants.map((v) => ({ v, g })));
-    const w = it.watt ? normWatt(it.watt) : null;
-    if (w) { const f = vs.filter((x) => normWatt(x.v.watt) === w); if (!f.length) { unresolved.push({ model: au, reason: 'watt_not_available', options: [...new Set(vs.map((x) => normWatt(x.v.watt)))] }); continue; } vs = f; }
-    else if (new Set(vs.map((x) => normWatt(x.v.watt))).size > 1) { unresolved.push({ model: au, reason: 'watt_needed', options: [...new Set(vs.map((x) => normWatt(x.v.watt)))] }); continue; }
-    if (vs.length > 1 && it.colour) { const c = norm(it.colour); const f = vs.filter((x) => norm(x.v.colour).includes(c) || c.includes(norm(x.v.colour))); if (f.length) vs = f; }
-    if (vs.length > 1 && new Set(vs.map((x) => JSON.stringify(x.v.prices))).size > 1) { unresolved.push({ model: au, reason: 'variant_unclear' }); continue; }
+    const allW = [...new Set(vs.map((x) => normWatt(x.v.watt)))];
+    const rw = resolveWatt({ watt: it.watt, wattAlt: it.wattAlt, qty: it.qty, qtyAlt: it.qtyAlt }, allW); it = { ...it, watt: rw.watt, qty: rw.qty };
+    if (it.watt) { const f = vs.filter((x) => wattMatches(it.watt, x.v.watt)); if (!f.length) return U('watt_not_available', allW); vs = f; }
+    else if (allW.length > 1) return U('watt_needed', allW);
+    if (vs.length > 1 && new Set(vs.map((x) => JSON.stringify(x.v.prices))).size > 1) { // same wattage, price depends on the finish
+      const cls = colourClasses(`${it.spec || ''} ${it.colour || ''}`);
+      const opts = [...new Set(vs.map((x) => CLASS_NAME[variantClass(x.v.colour)]))];
+      if (!cls.size) return U('colour_needed', opts);
+      const want = cls.has('G') ? 'G' : cls.has('R') ? 'R' : 'STD';
+      const f = vs.filter((x) => variantClass(x.v.colour) === want);
+      if (!f.length) return U('colour_not_available', opts);
+      vs = f;
+    }
     const { v, g } = vs[0];
     let tier = it.hint;
     if (!tier) tier = /tunable|dimmable/i.test(`${it.cct || ''} ${it.colour || ''}`) ? 'dimmable_tunable' : /\//.test(it.cct || '') ? 'three_in_one' : 'single_piece';
-    if (!v.prices[tier]) { unresolved.push({ model: au, reason: 'type_not_available', options: Object.keys(v.prices) }); continue; }
+    if (!v.prices[tier]) return U('type_not_available', Object.keys(v.prices));
     const qty = Math.floor(Number(it.qty));
-    if (!(qty >= 1) || qty > 100000) { unresolved.push({ model: au, reason: 'quantity_needed' }); continue; }
+    if (!(qty >= 1) || qty > 100000) return U('quantity_needed');
     const mrp = v.prices[tier], disc = money((mrp * DISCOUNT) / 100), rate = money(mrp - disc);
-    const colour = it.colour ? String(it.colour).toUpperCase() : tidyColour(v.colour).toUpperCase();
+    const spec = it.spec ? String(it.spec).toUpperCase() : (it.colour ? String(it.colour).toUpperCase() : tidyColour(v.colour).toUpperCase());
     const cct = it.cct && !/\//.test(it.cct) ? String(it.cct).toUpperCase() : (tier === 'three_in_one' ? '3-IN-1' : tier === 'dimmable_tunable' ? 'TUNABLE' : '');
     const product = nice(g.name).toUpperCase();
     lines.push({
-      product, code: g.code, model_label: label, watt: normWatt(v.watt), colour, cct, tier, qty, mrp, discount_pct: DISCOUNT, rate, amount: money(rate * qty),
-      description: [product, normWatt(v.watt), colour, cct].filter(Boolean).join(' \u2014 '),
+      i: idx, product, code: g.code, model_label: label, watt: normWatt(v.watt), colour: spec, cct, tier, qty, mrp, discount_pct: DISCOUNT, rate, amount: money(rate * qty),
+      cctMissing: !it.cct && !it.hint,
+      description: [product, normWatt(v.watt), spec, cct].filter(Boolean).join(' \u2014 '),
     });
-  }
+  });
   const subtotal = money(lines.reduce((s, l) => s + l.mrp * l.qty, 0)), grand = money(lines.reduce((s, l) => s + l.amount, 0));
   return { lines, unresolved, subtotal, total_discount: money(subtotal - grand), grand_total: grand };
 }
 
+// find a product from its name only (enquiries that have no code), e.g. "LED STRIP" or "Delta"
+const nn = (v) => String(v || '').toLowerCase().replace(/[^a-z0-9+]/g, '');
+function findByName(name) {
+  const n = nn(name); if (n.length < 3) return null;
+  const g = pricedGroups.filter((x) => nn(x.name) === n);
+  const codes = [...new Set(g.map((x) => x.web_model || toAU(x.code) || x.code))];
+  if (codes.length === 1) return codes[0];
+  if (codes.length > 1) return null;
+  const w = products.filter((p) => nn(p.name) === n);
+  const m = [...new Set(w.map((p) => p.model))];
+  return m.length === 1 ? m[0] : null;
+}
+
 const CATEGORY_OVERVIEW = [...new Set(variants.map((v) => v.category))].join('; ');
 
-module.exports = { findModels, optionsFor, cardText, parseSpecs, quoteFromSpecs, toAU, labelOf, normWatt, catalogIndex, searchProducts, getProductDetails, webProduct, buildQuotation, offer, DISCOUNT, TIER_LABEL, CATEGORY_OVERVIEW, money, products };
+module.exports = { resolveWatt, findByName, findWatt, wattMatches, findModels, optionsFor, cardText, parseSpecs, quoteFromSpecs, toAU, labelOf, normWatt, catalogIndex, searchProducts, getProductDetails, webProduct, buildQuotation, offer, DISCOUNT, TIER_LABEL, CATEGORY_OVERVIEW, money, products };

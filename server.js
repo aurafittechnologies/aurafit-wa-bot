@@ -106,9 +106,23 @@ app.post('/webhook', (req, res) => {
   } catch (e) { console.error(e); }
 });
 
-async function deliver(from, name, r) {
-  for (const a of r.actions) await send(from, a, name);
-  for (const n of r.notices || []) await notifyOwner(n);
+// The brain: guided flow first (instant), then Groq AI, then a polite team follow-up. Used by WhatsApp and the website chat.
+async function brain({ from, name, text, channel }) {
+  try {
+    const r = flow.handle({ from, waName: name, text, channel });
+    if (r.handled) { console.log(`[${from}] FLOW "${text.slice(0, 60).replace(/\n/g, ' ')}" -> ${r.actions.length} messages`); return { actions: r.actions, notices: r.notices }; }
+  } catch (e) { console.error('Flow error:', e); }
+  if (GROQ_API_KEY) {
+    try {
+      const r = await ai.respond({ from, name, text, channel });
+      console.log(`[${from}] AI "${text.slice(0, 60).replace(/\n/g, ' ')}" -> ${r.actions.length} attachments + reply`);
+      return { actions: [...r.actions, ...(r.reply ? [{ type: 'text', body: r.reply }] : [])], notices: r.notices };
+    } catch (e) { console.error('AI failed:', e.message); }
+  }
+  return {
+    actions: [{ type: 'text', raw: true, body: `Thank you for your message${name ? ', ' + flow.cleanName(name) : ''}. Our team will reach out to you shortly.` }],
+    notices: [`[follow_up] ${flow.cleanName(name) || 'Customer'} (${flow.contactFor(from)}) wrote: "${text.slice(0, 300)}"`],
+  };
 }
 
 async function process_(from, name, text, type, msgId) {
@@ -118,26 +132,12 @@ async function process_(from, name, text, type, msgId) {
     await notifyOwner(`Customer ${name || ''} (+${from}) sent a ${type} message. Please check WhatsApp.`);
     return;
   }
-  // 1. guided flow: instant and exact
-  try {
-    const r = flow.handle({ from, waName: name, text });
-    if (r.handled) { await deliver(from, name, r); console.log(`[${from}] FLOW "${text.slice(0, 60).replace(/\n/g, ' ')}" -> ${r.actions.length} messages`); return; }
-  } catch (e) { console.error('Flow error:', e); }
-  // 2. AI for open questions, recommendations and support
-  if (GROQ_API_KEY) {
-    try {
-      const r = await ai.respond({ from, name, text });
-      for (const a of r.actions) await send(from, a, name);
-      if (r.reply) await send(from, { type: 'text', body: r.reply }, name);
-      for (const n of r.notices) await notifyOwner(n);
-      console.log(`[${from}] AI "${text.slice(0, 60).replace(/\n/g, ' ')}" -> ${r.actions.length} attachments + reply`);
-      return;
-    } catch (e) { console.error('AI failed:', e.message); }
-  }
-  // 3. never leave the customer without an answer
-  await send(from, { type: 'text', raw: true, body: `Thank you for your message${name ? ', ' + flow.cleanName(name) : ''}. Our team will reach out to you shortly.` });
-  await notifyOwner(`[follow_up] ${flow.cleanName(name) || 'Customer'} (+${from}) wrote: "${text.slice(0, 300)}"`);
+  const r = await brain({ from, name, text, channel: 'wa' });
+  for (const a of r.actions) await send(from, a, name);
+  for (const n of r.notices || []) await notifyOwner(n);
 }
+
+require('./web').mount(app, brain, notifyOwner); // website chat widget API
 
 app.listen(PORT, () => {
   console.log(`AuraFit bot listening on ${PORT}`);

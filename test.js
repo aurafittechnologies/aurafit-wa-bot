@@ -1,7 +1,7 @@
 // Offline test: simulates Groq and WhatsApp, no keys or internet needed. Run: npm test
 process.env.VERIFY_TOKEN = 't'; process.env.ACCESS_TOKEN = 'test-token'; process.env.PHONE_NUMBER_ID = '123';
 process.env.OWNER_NUMBER = '919000000000'; process.env.GROQ_API_KEY = 'test-groq'; process.env.PORT = '3999';
-process.env.RENDER_EXTERNAL_URL = 'https://aurafit-wa-bot.onrender.com';
+process.env.RENDER_EXTERNAL_URL = 'https://aurafit-wa-bot.onrender.com'; process.env.WEB_ORIGINS = 'https://www.aurafittechnologies.com,http://localhost:4000';
 const realFetch = global.fetch;
 const sent = []; const groqSeen = []; let script = [];
 global.fetch = async (url, opts = {}) => {
@@ -72,6 +72,39 @@ const txt = (o) => o.filter((s) => s.type === 'text').map((s) => s.text.body).jo
   ok(o.some((s) => s.media_upload) && /attached/.test(txt(o)), 'AI create_quotation sends the PDF');
   o = await customer('919777777777', 'Vikram', 'quote 5 pcs AU-103 7W 3000K white');
   ok(o.some((s) => s.media_upload) && !/ADD/.test(txt(o)), 'message with code, specs and "quote" -> quotation immediately');
+  // large enquiry: quote everything possible in one go, list the rest
+  const rows = [['AU-101', '12W', 'BODY COL-WH', 3], ['AU-103', '7W', 'BODY COL-BK', 5], ['AU-107', '12W', 'BODY COL-GBK', 2], ['AU-110', '3W', 'BODY COL-BK', 6], ['AU-112', '12W', 'BODY COL-GBK', 2], ['AU-118', '12W', 'BODY COL-BK, REFLECTOR COL.-MB', 4], ['AU-132', '7W', 'BODY COL-BK', 2], ['AU-138', '2X12W', 'BODY COL-BK', 2], ['AU-203', '18W', 'BODY COL-WH, REFLECTOR COL.-GBK', 3], ['AU-205', '12W', 'BODY COL-BK', 2], ['AU-ZB', '15W', 'BODY COL-BK', 2], ['AU-503', '10W', 'BODY COL-BK', 2], ['LED STRIP', '', '', 2], ['LED STRIP', '', '', 1], ['M05 TR03 CONCEAL', '', '', 3], ['ALUMINIUM CHANNEL', '', '', 4], ['AU-118', '18W', 'BODY COL-WH', 1], ['AU-101', '', 'BODY COL-WH', 4]];
+  let big = 'Hello AuraFit team, I would like to enquire about the following products:\n\n';
+  rows.forEach((r, i) => { big += `${i + 1}.  ${r[0]}\nWattage: ${r[1] || '-'} | Specification: ${r[2] || '-'} | Qty: ${r[3]}\n\n`; });
+  big += 'Customer Name: Faizan\nContact Number: 9345318434\n\nPlease share pricing and availability. Thank you.';
+  o = await customer('919121212121', 'faizan', big);
+  const bq = o.find((s) => s.type === 'document' && s.document.id === 'MEDIA1');
+  ok(bq && /19,692\.00/.test(bq.document.caption), 'big enquiry (18 items): one quotation, total 19,692.00 (' + (bq && bq.document.caption.split('\n')[1]) + ')');
+  ok(/11 of 18 items/.test(txt(o)) && /AU-ZB/.test(txt(o)) && /LED STRIP \(2 items\)/.test(txt(o)) && /AU-118: 18W is not available/.test(txt(o)) && /AU-101: please confirm the wattage/.test(txt(o)), 'big enquiry: team items and items to confirm are listed, nothing is dropped');
+  ok(!/Which light colour/.test(txt(o)), 'big enquiry: no question blocks the quotation');
+  o = await customer('919131313131', 'Amit', 'Customer Name: Amit\nContact: 9876501234\n1. AU-110 | Wattage: 3W | Specification: RG | Qty: 2\n2. AU-130 | Wattage: 12W | Specification: BODY COL-GBK | Qty: 1\n3. AU-110 | Wattage: 3W | Qty: 1');
+  ok(/colour/.test(txt(o)) && o.some((s) => s.media_upload), 'finish decides the price: AU-110 RG and AU-130 GBK quoted, missing colour is asked');
+  // website chat API
+  const SITE = 'https://www.aurafittechnologies.com'; const sidW = 'a1b2c3d4e5f6a7b8c9d0e1f2';
+  const web = async (text, origin = SITE, sid = sidW) => { const r = await realFetch('http://localhost:3999/api/chat', { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: JSON.stringify({ sid, text }) }); return { status: r.status, json: await r.json().catch(() => ({})) }; };
+  const wtxt = (r) => (r.json.messages || []).filter((m) => m.type === 'text').map((m) => m.text).join('\n');
+  let w = await web('Hi');
+  ok(w.status === 200 && (w.json.messages || []).some((m) => m.type === 'file' && /brochure\.pdf$/.test(m.url)) && /May I know your name/.test(wtxt(w)), 'website chat: greeting + brochure + asks the name');
+  w = await web('Hi', 'https://evil.example.com'); ok(w.status === 403, 'website chat: other websites are blocked');
+  w = await web('Rahul Sharma'); ok(/Thank you, \*Rahul Sharma\*/.test(wtxt(w)), 'website chat: name captured and used');
+  w = await web('AU-101 12w 4000k white 10 pcs quote'); ok(/mobile number/.test(wtxt(w)), 'website chat: asks the mobile number before the quotation');
+  sent.length = 0;
+  w = await web('98765 43210');
+  const qf = (w.json.messages || []).find((m) => m.type === 'file');
+  ok(qf && /\/file\?t=[a-f0-9]{32}$/.test(qf.url), 'website chat: quotation returned as a download link');
+  const pdfRes = await realFetch(qf.url.replace('https://aurafit-wa-bot.onrender.com', 'http://localhost:3999'));
+  const pdfBuf = Buffer.from(await pdfRes.arrayBuffer());
+  ok(pdfRes.status === 200 && pdfBuf.slice(0, 4).toString() === '%PDF' && pdfBuf.length > 50000, 'website chat: quotation PDF downloads (' + pdfBuf.length + ' bytes)');
+  await new Promise((r) => setTimeout(r, 300));
+  ok(sent.some((s) => s.to === '919000000000' && /website chat/.test(s.text.body) && /Quotation AFT/.test(s.text.body)), 'website chat: owner alert says "website chat" with the mobile number');
+  w = await web('x', SITE, 'bad'); ok(w.status === 400, 'website chat: invalid session rejected');
+  const wj = await realFetch('http://localhost:3999/widget.js'); const wjt = await wj.text();
+  ok(wj.status === 200 && /aurafitChat/.test(wjt), 'widget.js served');
   // AI failure
   global.fetch = ((orig) => async (u, op) => (String(u).includes('api.groq.com') ? new Response('{"error":"x"}', { status: 404 }) : orig(u, op)))(global.fetch);
   o = await customer('919666666666', 'Anil', 'Do you do custom colours for chandeliers?');
