@@ -52,6 +52,12 @@
     '<div class="win" role="dialog" aria-label="AuraFit chat"><div class="hd"><div class="lg">' + logo + '</div><div><div class="t">AURAFIT ASSISTANT</div><div class="s">Products, quotations and support</div></div><button class="x" aria-label="Close chat">&times;</button></div>' +
     '<div class="ms" aria-live="polite"></div><div class="ch"></div>' +
     '<div class="in"><textarea rows="1" placeholder="Type your message..." aria-label="Type your message"></textarea><button class="sd">Send</button></div><div class="ft">AURAFIT TECHNOLOGIES</div></div>';
+  // keep the bubble hidden during the site's intro animation, but never for more than 4 seconds
+  host.style.setProperty('display', 'none', 'important');
+  (function reveal(t0) {
+    var locked = document.documentElement.classList.contains('intro-lock');
+    if (!locked || Date.now() - t0 > 4000) host.style.removeProperty('display'); else setTimeout(function () { reveal(t0); }, 300);
+  })(Date.now());
   document.body.appendChild(host);
 
   var $ = function (s) { return root.querySelector(s); };
